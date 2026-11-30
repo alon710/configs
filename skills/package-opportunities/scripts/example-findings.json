@@ -1,0 +1,483 @@
+{
+  "schema": 1,
+  "report": {
+    "id": "example-acme-api",
+    "title": "Acme API (example)",
+    "repo": "example/acme-api",
+    "ref": "main@4f9c2e1",
+    "scope": "whole repo",
+    "generated": "2026-11-30",
+    "stack": ["Python 3.12", "FastAPI", "SQLAlchemy 2", "Postgres 16", "React 19 (web/)"],
+    "summary": "Example report: the code locations are invented to show the page, and the package facts are real registry data from 2026-11-30. Nine findings across 16 domains. The biggest win is the hand-rolled job queue (about 310 net lines and a class of stuck-job bugs). The quickest are recurrence and retries, which can use dependencies the project already locks.",
+    "method": "scan.py over the repo, then every lead read by hand; measure.py on each location; pkg_facts.py for every package named below.",
+    "domains": [
+      {"key": "dates", "status": "opportunity", "note": "Recurrence and timezones hand-rolled; moment in web/."},
+      {"key": "data", "status": "covered", "note": "Reports already use polars."},
+      {"key": "storage", "status": "covered", "note": "Redis cache through the framework's cache layer."},
+      {"key": "database", "status": "covered", "note": "SQLAlchemy 2 everywhere; no raw SQL strings outside migrations."},
+      {"key": "queues", "status": "opportunity", "note": "Custom jobs table, worker loop and scheduler."},
+      {"key": "validation", "status": "opportunity", "note": "Webhook payloads checked by hand next to Pydantic models."},
+      {"key": "state", "status": "keep-custom", "note": "Order status table is small and stable."},
+      {"key": "parsing", "status": "partial", "note": "One regex-heavy importer; samples needed to judge it."},
+      {"key": "auth", "status": "opportunity", "note": "Password hashing with SHA-256 and a static salt."},
+      {"key": "networking", "status": "opportunity", "note": "Nine hand-written retry loops; tenacity already installed."},
+      {"key": "documents", "status": "not-present", "note": ""},
+      {"key": "search", "status": "opportunity", "note": "ILIKE plus difflib ranking in Python."},
+      {"key": "testing", "status": "covered", "note": "pytest, respx and time-machine already in place."},
+      {"key": "config", "status": "covered", "note": "pydantic-settings."},
+      {"key": "formatting", "status": "covered", "note": "Babel for currency."},
+      {"key": "utilities", "status": "not-present", "note": ""}
+    ],
+    "unverifiedLeads": [
+      "parsing: app/importers/legacy.py has 14 regexes over supplier files. It may be a CSV dialect that the csv module handles, but no sample files are in the repo to check."
+    ],
+    "previouslyDeclined": [
+      "Replace custom pagination with fastapi-pagination (declined 2026-08-12): the cursor format is part of the public API."
+    ]
+  },
+  "findings": [
+    {
+      "id": "recurrence-rrule",
+      "title": "Expand recurring events with dateutil.rrule",
+      "domain": "dates",
+      "verdict": "use-existing",
+      "priority": "P1",
+      "impact": "high",
+      "effort": "small",
+      "risk": "low",
+      "confidence": "high",
+      "summary": "A 214-line recurrence engine re-implements RFC 5545 rules that python-dateutil, already locked, covers.",
+      "current": {
+        "description": "recurrence.py stores rules as a JSON blob (freq, interval, weekdays, month_day) and steps through occurrences by hand, including month-end and weekday-of-month cases. It predates the dateutil dependency.",
+        "locations": [
+          {"path": "app/scheduling/recurrence.py", "lines": "14-262", "note": "expand(), next_occurrence(), _add_months()"},
+          {"path": "app/scheduling/models.py", "lines": "40-71", "note": "RecurrenceRule JSON shape"}
+        ],
+        "codeLines": 214,
+        "branches": 58,
+        "dependencies": ["python-dateutil 4.0.0 (locked; used only for dateutil.parser)"],
+        "evidence": "def _add_months(anchor, months):\n    total = anchor.month - 1 + months\n    year = anchor.year + total // 12\n    month = total % 12 + 1\n    if anchor.day > monthrange(year, month)[1]:\n        return None\n    return date(year, month, anchor.day)",
+        "churn": "14 commits, 6 of them fixes, 3 authors"
+      },
+      "recommendation": {
+        "approach": "Store each rule as an RRULE string and expand it with dateutil.rrule.rrulestr(rule, dtstart=start).between(a, b, inc=True). Keep a small adapter that converts existing JSON rules to RRULE once, in a data migration.",
+        "comparison": "rrule covers every rule the JSON shape can express, plus BYSETPOS (\"last Friday\"), EXDATE and COUNT, which support tickets have asked for. It skips nonexistent dates (31 February) the same way the custom code does.",
+        "packages": [
+          {"name": "python-dateutil", "ecosystem": "pypi", "version": "4.0.0", "role": "recommended", "api": "dateutil.rrule.rrulestr", "license": "BSD-3-Clause", "latestRelease": "2026-11-01", "releases12mo": 2, "downloadsWeek": 272471019, "stars": 2648, "scorecard": 4.4, "transitiveDeps": 1, "checked": "2026-11-30", "flags": ["Scorecard 'Maintained' 1/10"], "fit": "Already installed. The low Maintained score reflects few commits per quarter; 4.0.0 shipped on 2026-11-01.", "pros": ["No new dependency", "RFC 5545, so rules round-trip with calendar clients"], "cons": ["rrule objects are not JSON; store the string form"]}
+        ]
+      },
+      "estimate": {
+        "linesRemoved": 196,
+        "linesAdded": 28,
+        "filesTouched": 4,
+        "branchesRemoved": 51,
+        "depsAdded": 0,
+        "depsRemoved": 0,
+        "footprint": "No new dependency.",
+        "complexity": "recurrence.py drops from 58 branch points to about 7 in the adapter.",
+        "performance": "Unmeasured. rrule expands lazily, so long ranges stop allocating lists.",
+        "reliability": "6 of 14 commits on recurrence.py were fixes, all on month-end or DST edges that rrule already handles.",
+        "maintenance": "New rule types (BYSETPOS, EXDATE) come free instead of as new branches."
+      },
+      "migration": {
+        "steps": ["Add a rule_rrule column and a data migration that converts each JSON rule to an RRULE string.", "Swap expand() to rrulestr() behind the same function signature.", "Run both implementations side by side in tests over every stored rule for two years of dates.", "Drop the JSON column and _add_months() after one release."],
+        "risks": ["A stored rule the converter cannot express. The side-by-side test lists any such rule before cut-over."],
+        "breakingChanges": ["None for API clients: the response still returns dates."],
+        "tradeoffs": ["Rules become strings in the database, so ad-hoc SQL on weekday fields gets harder."],
+        "verification": "Property test: for every stored rule and 24 months of windows, old expand() == new expand()."
+      },
+      "rationale": "Highest value for the effort in the report: a dependency the project already ships replaces 196 lines that have needed six bug fixes."
+    },
+    {
+      "id": "retry-loops-tenacity",
+      "title": "Replace nine hand-written retry loops with tenacity",
+      "domain": "networking",
+      "verdict": "use-existing",
+      "priority": "P1",
+      "impact": "medium",
+      "effort": "quick-win",
+      "risk": "low",
+      "confidence": "high",
+      "summary": "Nine retry loops in six files each pick their own attempts, sleeps and exception lists; tenacity is already a dependency.",
+      "current": {
+        "description": "Each outbound integration wraps calls in for attempt in range(n) with time.sleep(2 ** attempt). Three loops retry on every exception, including 4xx responses; none add jitter.",
+        "locations": [
+          {"path": "app/integrations/stripe_client.py", "lines": "33-61", "note": "charge retry"},
+          {"path": "app/integrations/shipping.py", "lines": "48-90", "note": "two loops"},
+          {"path": "app/integrations/crm.py", "lines": "21-44"},
+          {"path": "app/notifications/sms.py", "lines": "17-39"},
+          {"path": "app/notifications/email.py", "lines": "52-80"},
+          {"path": "app/storage/uploads.py", "lines": "60-101", "note": "two loops"}
+        ],
+        "codeLines": 168,
+        "branches": 41,
+        "dependencies": ["tenacity 9.2.1 (locked; used once in app/db/session.py)"],
+        "evidence": "for attempt in range(5):\n    try:\n        return client.post(url, json=body)\n    except Exception:\n        time.sleep(2 ** attempt)\nraise RuntimeError(\"gave up\")",
+        "churn": "Loops copied between files; 2 incidents mention retry storms."
+      },
+      "recommendation": {
+        "approach": "One shared policy in app/integrations/retry.py: @retry(stop=stop_after_attempt(5), wait=wait_exponential_jitter(max=20), retry=retry_if_exception(is_transient)), where is_transient covers timeouts, connection errors and 429/5xx. Decorate the nine call sites with it.",
+        "comparison": "tenacity adds jitter, typed stop/wait strategies, async support and before/after hooks for logging, which the loops lack. stamina wraps tenacity with safer defaults but would be a second dependency for the same job.",
+        "packages": [
+          {"name": "tenacity", "ecosystem": "pypi", "version": "9.2.1", "role": "recommended", "api": "tenacity.retry + wait_exponential_jitter", "license": "Apache-2.0", "latestRelease": "2026-10-07", "releases12mo": 3, "downloadsWeek": 93576748, "stars": 8841, "scorecard": 6.7, "transitiveDeps": 0, "checked": "2026-11-30", "fit": "Already installed and used in one place.", "pros": ["No new dependency", "Async and sync"], "cons": ["Defaults retry everything unless retry= is set"]},
+          {"name": "stamina", "ecosystem": "pypi", "version": "26.2.0", "role": "alternative", "api": "stamina.retry(on=...)", "license": "MIT", "latestRelease": "2026-11-15", "releases12mo": 3, "downloadsWeek": 1332479, "stars": 1480, "checked": "2026-11-30", "fit": "Opinionated wrapper over tenacity with jitter and test helpers.", "pros": ["Safer defaults"], "cons": ["Second dependency for the same job"]}
+        ]
+      },
+      "estimate": {
+        "linesRemoved": 142,
+        "linesAdded": 30,
+        "filesTouched": 7,
+        "branchesRemoved": 37,
+        "depsAdded": 0,
+        "depsRemoved": 0,
+        "footprint": "No new dependency.",
+        "complexity": "Nine loops become one policy and nine decorators.",
+        "performance": "Jitter spreads retries during provider outages.",
+        "reliability": "Stops retrying 4xx responses, which today repeat a failing charge request five times.",
+        "maintenance": "Retry behaviour is changed in one place."
+      },
+      "migration": {
+        "steps": ["Add app/integrations/retry.py with the shared policy and is_transient().", "Replace the loops one integration per commit.", "Log attempts with tenacity's before_sleep hook."],
+        "risks": ["A call that relied on retrying a 4xx. Search the incident log before narrowing."],
+        "breakingChanges": [],
+        "tradeoffs": [],
+        "verification": "respx tests per integration: 503 twice then 200 succeeds; 400 fails at once; timeouts retry with jitter."
+      },
+      "rationale": "Quick, low-risk win that also fixes a real bug class (retrying non-transient errors)."
+    },
+    {
+      "id": "password-hashing-argon2",
+      "title": "Hash passwords with Argon2id instead of salted SHA-256",
+      "domain": "auth",
+      "verdict": "adopt",
+      "priority": "P1",
+      "impact": "high",
+      "effort": "small",
+      "risk": "medium",
+      "confidence": "high",
+      "summary": "Passwords are SHA-256 with one static salt, which a leaked table cannot survive. argon2-cffi is the standard fix.",
+      "current": {
+        "description": "hash_password() concatenates a salt from settings with the password and stores sha256 hex. verify_password() compares with ==, which is not constant-time.",
+        "locations": [
+          {"path": "app/auth/passwords.py", "lines": "1-48", "note": "hash_password(), verify_password()"},
+          {"path": "app/auth/routes.py", "lines": "88-104", "note": "login"}
+        ],
+        "codeLines": 36,
+        "branches": 6,
+        "dependencies": [],
+        "evidence": "def hash_password(raw: str) -> str:\n    return hashlib.sha256((settings.PASSWORD_SALT + raw).encode()).hexdigest()",
+        "churn": "2 commits"
+      },
+      "recommendation": {
+        "approach": "argon2.PasswordHasher() for new hashes. On login, verify legacy SHA-256 hashes the old way and rehash with Argon2id when they match (check_needs_rehash covers later parameter changes).",
+        "comparison": "Fast hashes are made to be computed quickly; password hashes must be slow and memory-hard. Argon2id is OWASP's first choice; bcrypt is acceptable but caps input at 72 bytes.",
+        "packages": [
+          {"name": "argon2-cffi", "ecosystem": "pypi", "version": "25.1.0", "role": "recommended", "api": "argon2.PasswordHasher", "license": "MIT", "latestRelease": "2025-06-03", "releases12mo": 0, "downloadsWeek": 18136011, "stars": 743, "scorecard": 7.9, "transitiveDeps": 3, "checked": "2026-11-30", "fit": "Stable, narrow API; no release in the last year is expected for a finished library.", "pros": ["Argon2id with sane defaults", "check_needs_rehash for upgrades"], "cons": ["cffi build dependency on unusual platforms"]},
+          {"name": "bcrypt", "ecosystem": "pypi", "version": "5.0.0", "role": "alternative", "api": "bcrypt.hashpw", "license": "Apache-2.0", "latestRelease": "2025-09-25", "releases12mo": 0, "downloadsWeek": 37822282, "stars": 1509, "scorecard": 7.1, "transitiveDeps": 0, "checked": "2026-11-30", "flags": ["native wheels only"], "fit": "Widely used, but truncates at 72 bytes.", "pros": ["Very common"], "cons": ["72-byte limit", "Not memory-hard"]}
+        ]
+      },
+      "estimate": {
+        "linesRemoved": 30,
+        "linesAdded": 24,
+        "filesTouched": 3,
+        "branchesRemoved": 2,
+        "depsAdded": 1,
+        "depsRemoved": 0,
+        "footprint": "+1 package, 3 transitive (cffi, pycparser, argon2-cffi-bindings).",
+        "complexity": "About the same size; the gain is security, not lines.",
+        "performance": "About 50 ms per login by design.",
+        "reliability": "Constant-time verification and per-password salts.",
+        "maintenance": "Parameters tuned by the library over time."
+      },
+      "migration": {
+        "steps": ["Add argon2-cffi.", "Write new hashes as Argon2id; tag legacy rows by prefix.", "Rehash on successful login.", "After 90 days, force a reset for accounts still on SHA-256."],
+        "risks": ["Login latency rises by about 50 ms."],
+        "breakingChanges": ["Accounts inactive for 90 days need a password reset."],
+        "tradeoffs": [],
+        "verification": "Tests: legacy hash logs in and is rehashed; Argon2 hash logs in; wrong password fails in both; timing test is not required."
+      },
+      "rationale": "Small change with a large security gain. Custom crypto is where hand-rolled code costs the most."
+    },
+    {
+      "id": "job-queue-procrastinate",
+      "title": "Move the custom jobs table and worker to procrastinate",
+      "domain": "queues",
+      "verdict": "adopt",
+      "priority": "P2",
+      "impact": "high",
+      "effort": "medium",
+      "risk": "medium",
+      "confidence": "medium",
+      "summary": "A 452-line queue (jobs table, SKIP LOCKED worker, retries, cron) duplicates a Postgres-backed task library, without its stuck-job recovery.",
+      "current": {
+        "description": "Jobs are rows with status, attempts and run_at. A worker loop polls with FOR UPDATE SKIP LOCKED every second; a scheduler thread inserts cron jobs. Jobs whose worker dies stay 'processing' until someone resets them by hand.",
+        "locations": [
+          {"path": "app/jobs/worker.py", "lines": "1-310", "note": "poll loop, retries, backoff"},
+          {"path": "app/jobs/models.py", "lines": "1-88", "note": "Job table"},
+          {"path": "app/jobs/scheduler.py", "lines": "1-140", "note": "cron thread"}
+        ],
+        "codeLines": 452,
+        "branches": 97,
+        "dependencies": [],
+        "evidence": "while not stop.is_set():\n    job = session.execute(select(Job).where(Job.status == 'pending', Job.run_at <= now()).with_for_update(skip_locked=True).limit(1)).scalar()\n    if job is None:\n        time.sleep(1)\n        continue",
+        "churn": "31 commits, 11 fixes; runbook has a 'reset stuck jobs' section"
+      },
+      "recommendation": {
+        "approach": "Define tasks with @app.task and periodic ones with @app.periodic(cron=...). Run procrastinate worker as the worker process. Keep the job payload shapes so producers change only their enqueue call.",
+        "comparison": "procrastinate uses the same Postgres, so no broker is added, and it handles locking, retries, periodic tasks, stalled-job recovery and an admin shell. Celery is more mature but needs Redis or RabbitMQ and a result backend, a bigger operational change for this load (about 2k jobs a day).",
+        "packages": [
+          {"name": "procrastinate", "ecosystem": "pypi", "version": "3.12.0", "role": "recommended", "api": "procrastinate.App, @app.task, @app.periodic", "license": "MIT", "latestRelease": "2026-11-19", "releases12mo": 11, "downloadsWeek": 968832, "stars": 1465, "scorecard": 5.9, "checked": "2026-11-30", "fit": "Postgres-native and async; fits the existing database.", "pros": ["No new infrastructure", "Stalled-job recovery"], "cons": ["Smaller community than Celery"]},
+          {"name": "celery", "ecosystem": "pypi", "version": "5.7.0", "role": "alternative", "api": "celery.Celery", "license": "BSD-3-Clause", "latestRelease": "2026-11-05", "releases12mo": 8, "downloadsWeek": 12083387, "stars": 29265, "scorecard": 6.9, "transitiveDeps": 14, "checked": "2026-11-30", "fit": "The default choice at higher volume.", "pros": ["Very mature", "Large ecosystem"], "cons": ["Needs a broker", "14 transitive dependencies"]}
+        ]
+      },
+      "estimate": {
+        "linesRemoved": 398,
+        "linesAdded": 85,
+        "filesTouched": 12,
+        "branchesRemoved": 82,
+        "depsAdded": 1,
+        "depsRemoved": 0,
+        "footprint": "+1 package; procrastinate's own tables in Postgres.",
+        "complexity": "The worker, scheduler and retry code go away; tasks stay plain functions.",
+        "performance": "Unmeasured. LISTEN/NOTIFY replaces one-second polling, so jobs start sooner and idle load drops.",
+        "reliability": "Removes the stuck-'processing' failure mode behind 11 fix commits and a runbook step.",
+        "maintenance": "Upgrades replace hand maintenance of locking and scheduling code."
+      },
+      "migration": {
+        "steps": ["Add procrastinate and apply its schema migration.", "Port one low-risk task and run both queues side by side.", "Port the rest, then periodic tasks.", "Drain the old table, then drop worker.py and scheduler.py."],
+        "risks": ["Exactly-once assumptions in tasks. Audit tasks for idempotency first."],
+        "breakingChanges": ["The admin page that lists jobs reads the old table and must move to procrastinate's tables."],
+        "tradeoffs": ["A second set of tables in Postgres."],
+        "verification": "Integration test that kills a worker mid-job and checks the job is retried; staging soak for a week."
+      },
+      "rationale": "The largest reduction and a real reliability gain, but it touches production job flow, so it sits behind the two P1 quick wins."
+    },
+    {
+      "id": "moment-to-date-fns",
+      "title": "Replace moment with date-fns in web/",
+      "domain": "dates",
+      "verdict": "replace",
+      "priority": "P2",
+      "impact": "medium",
+      "effort": "medium",
+      "risk": "low",
+      "confidence": "high",
+      "summary": "moment is in maintenance mode and cannot be tree-shaken; 23 files use about 15 of its functions.",
+      "current": {
+        "description": "web/ formats and compares dates with moment in 23 files, plus moment-timezone for the store-hours widget.",
+        "locations": [
+          {"path": "web/src/lib/dates.ts", "lines": "1-64", "note": "wrappers"},
+          {"path": "web/src/features/orders/OrderTimeline.tsx", "lines": "12-80"}
+        ],
+        "codeLines": 64,
+        "branches": 9,
+        "dependencies": ["moment 2.31.0", "moment-timezone"],
+        "evidence": "rg -l \"from 'moment'\" web/src | wc -l\n23",
+        "churn": ""
+      },
+      "recommendation": {
+        "approach": "Swap each moment call for the matching date-fns function (format, addDays, isBefore, formatDistance) and use date-fns-tz or Intl.DateTimeFormat for the store-hours widget.",
+        "comparison": "date-fns is modular, so only the functions used ship. moment's own docs call it a legacy project and recommend alternatives.",
+        "packages": [
+          {"name": "date-fns", "ecosystem": "npm", "version": "4.4.0", "role": "recommended", "api": "format, addDays, isBefore, formatDistance", "license": "MIT", "latestRelease": "2026-05-29", "releases12mo": 5, "downloadsWeek": 112715887, "stars": 36661, "scorecard": 4.5, "transitiveDeps": 0, "checked": "2026-11-30", "fit": "Function-per-import API maps one-to-one onto the calls in use.", "pros": ["Tree-shakable", "Immutable dates"], "cons": ["Format tokens differ from moment's (YYYY vs yyyy)"]},
+          {"name": "moment", "ecosystem": "npm", "version": "2.31.0", "role": "rejected", "license": "MIT", "latestRelease": "2026-09-15", "releases12mo": 1, "downloadsWeek": 48080740, "stars": 47869, "scorecard": 6.1, "transitiveDeps": 0, "checked": "2026-11-30", "fit": "The current dependency.", "pros": [], "cons": ["Maintenance mode", "Mutable API", "Not tree-shakable"]}
+        ]
+      },
+      "estimate": {
+        "linesRemoved": 40,
+        "linesAdded": 22,
+        "filesTouched": 24,
+        "depsAdded": 1,
+        "depsRemoved": 2,
+        "footprint": "Removes moment and moment-timezone (about 4.3 MB unpacked); date-fns ships only the imported functions.",
+        "complexity": "Little change; this is about bundle and maintenance.",
+        "performance": "Unmeasured; expect a smaller client bundle.",
+        "reliability": "Immutable dates remove a class of in-place mutation bugs.",
+        "maintenance": "Leaves a library in maintenance mode."
+      },
+      "migration": {
+        "steps": ["Map every moment call to its date-fns function in dates.ts.", "Replace imports file by file.", "Remove moment and moment-timezone."],
+        "risks": ["Format token differences. Snapshot tests on formatted strings catch them."],
+        "breakingChanges": [],
+        "tradeoffs": [],
+        "verification": "Snapshot tests of every formatted date in the UI, in two time zones."
+      },
+      "rationale": "Worth doing, but the payoff is bundle size and future maintenance rather than lines."
+    },
+    {
+      "id": "webhook-payloads-pydantic",
+      "title": "Validate webhook payloads with the Pydantic models already in the code",
+      "domain": "validation",
+      "verdict": "use-existing",
+      "priority": "P2",
+      "impact": "medium",
+      "effort": "medium",
+      "risk": "low",
+      "confidence": "medium",
+      "summary": "Four webhook handlers check payload shape with 60+ isinstance and key checks while Pydantic models for the same events exist.",
+      "current": {
+        "description": "Handlers parse JSON and walk dicts with .get() chains and isinstance checks, raising ValueError with different messages. app/schemas/events.py already defines models for three of the four providers.",
+        "locations": [
+          {"path": "app/webhooks/stripe.py", "lines": "20-140"},
+          {"path": "app/webhooks/shipping.py", "lines": "15-118"},
+          {"path": "app/webhooks/crm.py", "lines": "10-96"},
+          {"path": "app/webhooks/sms.py", "lines": "8-60"}
+        ],
+        "codeLines": 312,
+        "branches": 74,
+        "dependencies": ["pydantic 2 (installed)"],
+        "evidence": "if not isinstance(payload.get(\"data\"), dict):\n    raise ValueError(\"bad data\")\nobj = payload[\"data\"].get(\"object\") or {}\nif \"id\" not in obj:\n    raise ValueError(\"missing id\")",
+        "churn": "19 commits, 5 fixes"
+      },
+      "recommendation": {
+        "approach": "Parse each body with Model.model_validate_json(raw) in one dependency, return 422 with the validation errors, and pass typed models to the handlers. Add the missing SMS model.",
+        "comparison": "Pydantic gives one error format, typed access and generated OpenAPI docs; the hand checks miss nested fields in two handlers.",
+        "packages": [
+          {"name": "pydantic", "ecosystem": "pypi", "version": "2.14.4", "role": "recommended", "api": "BaseModel.model_validate_json", "license": "MIT", "latestRelease": "2026-11-19", "releases12mo": 20, "downloadsWeek": 280613208, "stars": 29683, "scorecard": 6.8, "checked": "2026-11-30", "fit": "Already the project's schema library.", "pros": ["No new dependency"], "cons": []}
+        ]
+      },
+      "estimate": {
+        "linesRemoved": 230,
+        "linesAdded": 95,
+        "filesTouched": 6,
+        "branchesRemoved": 60,
+        "depsAdded": 0,
+        "depsRemoved": 0,
+        "footprint": "No new dependency.",
+        "complexity": "Shape checks move into declarative models.",
+        "performance": "model_validate_json parses and validates in Rust; likely faster than json.loads plus checks. Unmeasured.",
+        "reliability": "Nested fields are validated; today two handlers crash with KeyError on partial payloads.",
+        "maintenance": "Provider schema changes are made in one model."
+      },
+      "migration": {
+        "steps": ["Add the SMS model.", "Switch one handler at a time to typed models.", "Delete the hand checks and their tests once each handler is switched."],
+        "risks": ["Providers sending fields the models reject. Use extra='ignore' and log validation failures for a week."],
+        "breakingChanges": ["Invalid payloads now get 422 instead of 400."],
+        "tradeoffs": [],
+        "verification": "Replay last month's stored webhook bodies through both paths in a test."
+      },
+      "rationale": "Removes a bug class (KeyError on partial payloads) with the library the project already standardised on."
+    },
+    {
+      "id": "ilike-search-pg-trgm",
+      "title": "Rank product search with pg_trgm instead of ILIKE plus difflib",
+      "domain": "search",
+      "verdict": "use-builtin",
+      "priority": "P2",
+      "impact": "medium",
+      "effort": "small",
+      "risk": "medium",
+      "confidence": "medium",
+      "summary": "Search loads every ILIKE match into Python and ranks it with difflib; Postgres can index and rank it.",
+      "current": {
+        "description": "search_products() runs name ILIKE '%term%', loads all matches, scores them with difflib.SequenceMatcher and slices the top 20. Typos return nothing because ILIKE needs an exact substring.",
+        "locations": [{"path": "app/search/products.py", "lines": "20-160", "note": "search_products(), _rank()"}],
+        "codeLines": 118,
+        "branches": 22,
+        "dependencies": [],
+        "evidence": "rows = session.execute(select(Product).where(Product.name.ilike(f\"%{q}%\"))).scalars().all()\nranked = sorted(rows, key=lambda p: SequenceMatcher(None, q, p.name).ratio(), reverse=True)[:20]",
+        "churn": "8 commits"
+      },
+      "recommendation": {
+        "approach": "CREATE EXTENSION pg_trgm; add a GIN trigram index on products.name; order by similarity(name, :q) with the % operator and LIMIT 20 in SQL.",
+        "comparison": "Trigram similarity tolerates typos and runs on an index; ranking in Python reads every match. A search engine (Meilisearch, Typesense) would be the next step only if facets or relevance tuning are needed.",
+        "packages": []
+      },
+      "estimate": {
+        "linesRemoved": 96,
+        "linesAdded": 22,
+        "filesTouched": 3,
+        "branchesRemoved": 18,
+        "depsAdded": 0,
+        "depsRemoved": 0,
+        "footprint": "A Postgres extension that ships with Postgres; one index.",
+        "complexity": "Ranking moves into one SQL expression.",
+        "performance": "Expected large gain on broad terms, which read thousands of rows today. Unmeasured: benchmark on a production-sized copy before claiming a number.",
+        "reliability": "Typo-tolerant results.",
+        "maintenance": "No ranking code to maintain."
+      },
+      "migration": {
+        "steps": ["Migration: enable pg_trgm and build the index CONCURRENTLY.", "Swap the query behind search_products().", "Compare top-20 results for the 200 most common queries."],
+        "risks": ["Managed Postgres plans that disallow the extension. Check the provider first."],
+        "breakingChanges": ["Result order changes for some queries."],
+        "tradeoffs": ["The index adds write cost on products."],
+        "verification": "Golden test of the 200 most common queries, reviewed by product."
+      },
+      "rationale": "A database feature the project already pays for replaces code that is both slower and less forgiving."
+    },
+    {
+      "id": "pytz-zoneinfo",
+      "title": "Drop pytz for the standard library's zoneinfo",
+      "domain": "dates",
+      "verdict": "use-builtin",
+      "priority": "P3",
+      "impact": "low",
+      "effort": "quick-win",
+      "risk": "low",
+      "confidence": "high",
+      "summary": "Seven pytz.localize calls can use zoneinfo (stdlib since 3.9), removing a dependency and its localize/normalize pitfalls.",
+      "current": {
+        "description": "pytz.timezone(...).localize(dt) in seven places; one place uses replace(tzinfo=pytz.timezone(...)), which gives LMT offsets.",
+        "locations": [
+          {"path": "app/stores/hours.py", "lines": "10-58"},
+          {"path": "app/reports/daily.py", "lines": "30-44"}
+        ],
+        "codeLines": 26,
+        "branches": 3,
+        "dependencies": ["pytz"],
+        "evidence": "opening = pytz.timezone(store.tz).localize(datetime.combine(day, store.opens_at))",
+        "churn": ""
+      },
+      "recommendation": {
+        "approach": "datetime.combine(day, t, tzinfo=ZoneInfo(store.tz)); remove pytz from dependencies.",
+        "comparison": "zoneinfo uses the system tz database (or the tzdata package on Windows and slim images) and works with plain datetime arithmetic.",
+        "packages": []
+      },
+      "estimate": {
+        "linesRemoved": 18,
+        "linesAdded": 12,
+        "filesTouched": 3,
+        "branchesRemoved": 1,
+        "depsAdded": 0,
+        "depsRemoved": 1,
+        "footprint": "-1 package (add tzdata only if the image lacks /usr/share/zoneinfo).",
+        "complexity": "Same size.",
+        "reliability": "Fixes the LMT offset bug in daily.py.",
+        "maintenance": "One less dependency to update."
+      },
+      "migration": {
+        "steps": ["Replace the seven calls.", "Remove pytz.", "Add tzdata if the container image has no tz database."],
+        "risks": [],
+        "breakingChanges": [],
+        "tradeoffs": [],
+        "verification": "Tests around a DST transition in two store time zones."
+      },
+      "rationale": "Opportunistic: do it when touching these files."
+    },
+    {
+      "id": "order-status-table-keep",
+      "title": "Keep the order status transition table",
+      "domain": "state",
+      "verdict": "keep-custom",
+      "confidence": "high",
+      "summary": "A 40-line transition table is clearer than a state machine library would be.",
+      "current": {
+        "description": "ALLOWED_TRANSITIONS maps each order status to the statuses it may move to; transition() checks it and writes an audit row.",
+        "locations": [{"path": "app/orders/status.py", "lines": "1-52"}],
+        "codeLines": 40,
+        "branches": 5,
+        "dependencies": [],
+        "evidence": "ALLOWED_TRANSITIONS = {\n    \"pending\": {\"paid\", \"cancelled\"},\n    \"paid\": {\"shipped\", \"refunded\"},\n    ...\n}",
+        "churn": "3 commits in two years, no fixes"
+      },
+      "recommendation": {
+        "approach": "No change.",
+        "comparison": "python-statemachine and transitions add guards, callbacks and diagrams. None are needed: there are no guards or side effects beyond the audit row.",
+        "packages": [
+          {"name": "transitions", "ecosystem": "pypi", "role": "rejected", "fit": "Full-featured FSM library.", "pros": ["Diagrams"], "cons": ["A dependency to replace 40 stable lines"]}
+        ]
+      },
+      "rationale": "Small, stable, readable and bug-free for two years. A library would add a dependency and indirection for no gain. Recorded so later runs skip it."
+    }
+  ]
+}
